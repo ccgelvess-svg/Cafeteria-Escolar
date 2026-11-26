@@ -3,7 +3,7 @@ name: Supabase keep-alive
 on:
   schedule:
     # GitHub Actions cron uses UTC. 07:00 UTC is 02:00 in Colombia (UTC-5).
-    - cron: "0 7 * * *"
+    - cron: "0 1,7,13,19 * * *"
   workflow_dispatch:
 
 permissions:
