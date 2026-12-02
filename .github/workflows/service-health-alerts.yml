@@ -1,0 +1,221 @@
+name: Service health alerts
+
+on:
+  schedule:
+    # Offset from the top of the hour to reduce GitHub Actions scheduling delays.
+    - cron: "11,26,41,56 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run the monitor or send a Telegram test message
+        required: true
+        default: monitor
+        type: choice
+        options:
+          - monitor
+          - test
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+concurrency:
+  group: cafeteria-escolar-service-health-alerts
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    name: Monitor production services
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      SUPABASE_KEEPALIVE_WORKFLOW: supabase-keepalive.yml
+      SUPABASE_MAX_AGE_SECONDS: "172800"
+      VERCEL_PRODUCTION_URL: https://cafeteria-escolar-five.vercel.app/
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+    steps:
+      - name: Check notification configuration
+        id: config
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          missing=()
+          [[ -n "${TELEGRAM_BOT_TOKEN:-}" ]] || missing+=(TELEGRAM_BOT_TOKEN)
+          [[ -n "${TELEGRAM_CHAT_ID:-}" ]] || missing+=(TELEGRAM_CHAT_ID)
+          if (( ${#missing[@]} > 0 )); then
+            if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+              echo "::error::Missing required GitHub Secrets: ${missing[*]}"
+              exit 1
+            fi
+            echo "::notice::Telegram alerts are pending activation; missing: ${missing[*]}"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Send Telegram test message
+        if: ${{ steps.config.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'test' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          message="PRUEBA OK - Cafeteria Escolar: alertas automaticas activadas. $(date -u +'%Y-%m-%d %H:%M UTC')"
+          response_file="$(mktemp)"
+          http_code="$(curl --silent --show-error --location \
+            --retry 2 --retry-delay 5 --connect-timeout 15 --max-time 45 \
+            --output "$response_file" --write-out '%{http_code}' \
+            --request POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${message}" \
+            --data-urlencode 'disable_web_page_preview=true')"
+          if [[ "$http_code" != 2* ]] || ! jq -e '.ok == true' "$response_file" >/dev/null; then
+            description="$(jq -r '.description // "Unknown Telegram API error"' "$response_file" 2>/dev/null || true)"
+            echo "::error::Telegram rejected the test message (HTTP ${http_code}): ${description}"
+            exit 1
+          fi
+          echo "Telegram delivered the test message (HTTP ${http_code})."
+
+      - name: Stop after test
+        if: ${{ steps.config.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'test' }}
+        shell: bash
+        run: exit 0
+
+      - name: Check Supabase keep-alive and Vercel
+        if: ${{ steps.config.outputs.enabled == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.mode == 'test') }}
+        id: health
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          api="https://api.github.com/repos/${REPOSITORY}"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          now_epoch="$(date -u +%s)"
+
+          runs_json="$(curl --fail-with-body --silent --show-error --location \
+            "${auth[@]}" \
+            "${api}/actions/workflows/${SUPABASE_KEEPALIVE_WORKFLOW}/runs?status=success&per_page=1")"
+          last_success="$(jq -r '.workflow_runs[0].updated_at // empty' <<<"$runs_json")"
+          if [[ -z "$last_success" ]]; then
+            supabase_state=down
+            supabase_detail="No successful Supabase keep-alive run was found."
+          else
+            last_epoch="$(date -u -d "$last_success" +%s)"
+            age_seconds="$((now_epoch - last_epoch))"
+            if (( age_seconds >= SUPABASE_MAX_AGE_SECONDS )); then
+              supabase_state=down
+              supabase_detail="Last successful keep-alive: ${last_success} ($((age_seconds / 3600)) hours ago)."
+            else
+              supabase_state=up
+              supabase_detail="Last successful keep-alive: ${last_success} ($((age_seconds / 3600)) hours ago)."
+            fi
+          fi
+
+          vercel_state=down
+          vercel_detail="Production endpoint failed four consecutive checks."
+          for attempt in 1 2 3 4; do
+            code="$(curl --silent --show-error --location \
+              --header 'Cache-Control: no-cache' \
+              --connect-timeout 15 --max-time 30 \
+              --output /dev/null --write-out '%{http_code}' \
+              "${VERCEL_PRODUCTION_URL}?health_check=${GITHUB_RUN_ID}-${attempt}" || true)"
+            if [[ "$code" == 2* || "$code" == 3* ]]; then
+              vercel_state=up
+              vercel_detail="Production endpoint responded with HTTP ${code}."
+              break
+            fi
+            vercel_detail="Attempt ${attempt}/4 returned HTTP ${code:-000}."
+            (( attempt == 4 )) || sleep 30
+          done
+
+          {
+            echo "supabase_state=${supabase_state}"
+            echo "vercel_state=${vercel_state}"
+            echo "supabase_detail=${supabase_detail}"
+            echo "vercel_detail=${vercel_detail}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo '### Production health check'
+            echo "- Supabase keep-alive: **${supabase_state}** — ${supabase_detail}"
+            echo "- Vercel: **${vercel_state}** — ${vercel_detail}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alert on incidents and recoveries
+        if: ${{ steps.config.outputs.enabled == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.mode == 'test') }}
+        shell: bash
+        env:
+          SUPABASE_STATE: ${{ steps.health.outputs.supabase_state }}
+          SUPABASE_DETAIL: ${{ steps.health.outputs.supabase_detail }}
+          VERCEL_STATE: ${{ steps.health.outputs.vercel_state }}
+          VERCEL_DETAIL: ${{ steps.health.outputs.vercel_detail }}
+        run: |
+          set -Eeuo pipefail
+
+          api="https://api.github.com/repos/${REPOSITORY}"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+
+          send_telegram() {
+            local message="$1" response_file http_code
+            response_file="$(mktemp)"
+            http_code="$(curl --silent --show-error --location \
+              --retry 2 --retry-delay 5 --connect-timeout 15 --max-time 45 \
+              --output "$response_file" --write-out '%{http_code}' \
+              --request POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=${message}" \
+              --data-urlencode 'disable_web_page_preview=true')"
+            if [[ "$http_code" != 2* ]] || ! jq -e '.ok == true' "$response_file" >/dev/null; then
+              description="$(jq -r '.description // "Unknown Telegram API error"' "$response_file" 2>/dev/null || true)"
+              echo "::error::Telegram rejected the alert (HTTP ${http_code}): ${description}"
+              return 1
+            fi
+            echo "Telegram delivered the alert (HTTP ${http_code})."
+          }
+
+          find_open_incident() {
+            local marker="$1"
+            curl --fail-with-body --silent --show-error --location \
+              "${auth[@]}" "${api}/issues?state=open&per_page=100" |
+              jq -r --arg marker "$marker" '[.[] | select(.pull_request == null) | select((.body // "") | contains($marker))][0].number // empty'
+          }
+
+          open_incident() {
+            local service="$1" marker="$2" detail="$3" title body payload
+            title="[ALERTA] ${service} no disponible"
+            body="${marker}\n\nDeteccion automatica: ${detail}\n\nWorkflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            payload="$(jq -n --arg title "$title" --arg body "$body" '{title:$title, body:$body}')"
+            # A provider failure must leave no open marker, so the next run retries.
+            send_telegram "ALERTA - Cafeteria Escolar: ${service}. ${detail} Revision: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            curl --fail-with-body --silent --show-error --location \
+              --request POST "${auth[@]}" -H 'Content-Type: application/json' \
+              --data "$payload" "${api}/issues" >/dev/null
+          }
+
+          close_incident() {
+            local service="$1" issue_number="$2" detail="$3" payload
+            payload='{"state":"closed","state_reason":"completed"}'
+            # Keep the incident open if delivery fails so the next run retries recovery.
+            send_telegram "RECUPERADO - Cafeteria Escolar: ${service}. ${detail}"
+            curl --fail-with-body --silent --show-error --location \
+              --request PATCH "${auth[@]}" -H 'Content-Type: application/json' \
+              --data "$payload" "${api}/issues/${issue_number}" >/dev/null
+          }
+
+          reconcile() {
+            local service="$1" state="$2" marker="$3" detail="$4" issue_number
+            issue_number="$(find_open_incident "$marker")"
+            if [[ "$state" == down && -z "$issue_number" ]]; then
+              open_incident "$service" "$marker" "$detail"
+            elif [[ "$state" == up && -n "$issue_number" ]]; then
+              close_incident "$service" "$issue_number" "$detail"
+            else
+              echo "No notification transition for ${service} (${state})."
+            fi
+          }
+
+          reconcile "Supabase lleva 48 horas sin Keep-Alive exitoso" "$SUPABASE_STATE" '<!-- cafeteria-health:supabase -->' "$SUPABASE_DETAIL"
+          reconcile "Vercel presenta una caida confirmada" "$VERCEL_STATE" '<!-- cafeteria-health:vercel -->' "$VERCEL_DETAIL"
