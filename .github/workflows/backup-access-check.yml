@@ -1,0 +1,34 @@
+name: Verificar acceso para respaldo
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ${{ secrets.SUPABASE_KEEPALIVE_DATABASE_URL }}
+      PGCONNECT_TIMEOUT: '15'
+      PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=10000'
+    steps:
+      - name: Verificar lectura de tablas
+        shell: bash
+        run: |
+          if ! psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -P pager=off 2>/dev/null <<'SQL'
+          SELECT
+            count(*) AS tablas_publicas,
+            count(*) FILTER (
+              WHERE has_schema_privilege(n.oid, 'USAGE')
+                AND has_table_privilege(c.oid, 'SELECT')
+                AND NOT row_security_active(c.oid)
+            ) AS tablas_con_lectura_completa
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p');
+          SQL
+          then
+            echo "::error::No se pudo verificar el acceso a Supabase."
+            exit 1
+          fi
